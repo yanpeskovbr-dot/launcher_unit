@@ -34,8 +34,7 @@ jobs:
           DIR=$(dirname "$(find work -name settings.gradle | head -1)")
           echo "DIR=$DIR" >> $GITHUB_ENV
 
-          # --- база: classes*.dex + lib + assets ---
-          mkdir base
+          # --- base.zip = APK базы ---
           if [ -f base.zip ]; then
             echo "base.zip найден в репозитории"
           elif [ -n "$BASE_URL" ]; then
@@ -43,58 +42,54 @@ jobs:
           else
             gh release download base -p base.zip
           fi
-          unzip -q base.zip -d base
+          unzip -l base.zip | grep -q AndroidManifest.xml || { echo "base.zip не похож на APK"; exit 1; }
 
-          # --- dex базы: потом добавим в готовый APK как classes2.dex, classes3.dex ... ---
-          mkdir dexadd
-          n=2
-          for f in $(find base -name 'classes*.dex' | sort); do
-            cp "$f" "dexadd/classes$n.dex"
-            n=$((n+1))
-          done
-          ls -la dexadd
-          if [ -z "$(ls dexadd)" ]; then echo "В base.zip нет classes.dex"; exit 1; fi
-
-          # --- нативные библиотеки ---
-          LIB=$(find base -type d -name lib | head -1)
-          for abi in arm64-v8a armeabi-v7a; do
-            if [ -d "$LIB/$abi" ]; then
-              mkdir -p "$DIR/app/src/main/jniLibs/$abi"
-              cp -r "$LIB/$abi/." "$DIR/app/src/main/jniLibs/$abi/"
-            fi
-          done
-
-          # --- assets базы (если есть) ---
-          if [ -d base/assets ]; then
-            mkdir -p "$DIR/app/src/main/assets"
-            cp -r base/assets/. "$DIR/app/src/main/assets/"
-          fi
-
-          # --- lint не нужен (класс GTASA приходит позже, из dex базы) ---
+          # --- lint не нужен ---
           sed -i 's|buildFeatures { buildConfig true }|buildFeatures { buildConfig true }\n    lint { checkReleaseBuilds false; abortOnError false }|' "$DIR/app/build.gradle"
-
-          # --- targetSdk как у оригинальной базы (иначе libsamp не может патчить libGTASA) ---
-          sed -i 's/targetSdk 35/targetSdk 24/' "$DIR/app/build.gradle"
-          grep -n "targetSdk" "$DIR/app/build.gradle"
 
           # --- ссылка на кеш ---
           ESC=$(printf '%s' "$CACHE_URL" | sed -e 's/[&|\\]/\\&/g')
           sed -i "s|PASTE_CACHE_ZIP_LINK_HERE|$ESC|" "$DIR/app/build.gradle"
 
-      - name: Build
+      - name: Build launcher dex
         run: |
           cd "$DIR"
           gradle assembleRelease --no-daemon
 
-      - name: Add base dex and sign
+      - name: Put launcher into base APK and sign
         run: |
           set -e
-          APK=$(find "$DIR" -path '*outputs/apk/release/*.apk' | head -1)
-          echo "APK: $APK"
+          LAUNCHER_APK=$(find "$DIR" -path '*outputs/apk/release/*.apk' | head -1)
+          echo "Launcher APK: $LAUNCHER_APK"
           mkdir -p final
-          cp "$APK" final/unsigned.apk
-          (cd dexadd && zip -q ../final/unsigned.apk classes*.dex)
-          zip -q -d final/unsigned.apk 'META-INF/*' || true
+          python3 - "$LAUNCHER_APK" base.zip final/unsigned.apk <<'PY'
+          import re, sys, zipfile
+          launcher_apk, base_apk, out_path = sys.argv[1:4]
+          launcher_dex = zipfile.ZipFile(launcher_apk).read('classes.dex')
+          zb = zipfile.ZipFile(base_apk)
+
+          def idx(n):
+              m = re.search(r'classes(\d*)\.dex$', n)
+              return int(m.group(1) or 1)
+
+          base_dex = sorted([n for n in zb.namelist() if re.fullmatch(r'classes\d*\.dex', n)], key=idx)
+          rename = {n: 'classes%d.dex' % (idx(n) + 1) for n in base_dex}
+          print('base dex:', rename)
+
+          sig = re.compile(r'^META-INF/[^/]+\.(SF|RSA|DSA|EC|MF)$|^META-INF/CERT\.')
+          with zipfile.ZipFile(out_path, 'w') as zo:
+              zo.writestr(zipfile.ZipInfo('classes.dex', (1981, 1, 1, 1, 1, 0)), launcher_dex,
+                          compress_type=zipfile.ZIP_DEFLATED)
+              for item in zb.infolist():
+                  name = item.filename
+                  if name.endswith('/') or sig.match(name):
+                      continue
+                  zi = zipfile.ZipInfo(rename.get(name, name), item.date_time)
+                  zi.compress_type = item.compress_type
+                  zi.external_attr = item.external_attr
+                  zo.writestr(zi, zb.read(name))
+          print('written', out_path)
+          PY
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$BT/zipalign" -p -f 4 final/unsigned.apk final/aligned.apk
           keytool -genkeypair -keystore final/ks.jks -storepass android -keypass android \
