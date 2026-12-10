@@ -1,0 +1,96 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+
+env:
+  # 1) ПРЯМАЯ публичная ссылка на zip с кешем (anim, texdb, audio, data, models, SAMP в корне архива)
+  CACHE_URL: "https://www.dropbox.com/scl/fi/nc40l1o9upelfwb2turj3/cache.zip?rlkey=9xgz6d2vy45t01rtajii63cx5&st=c9bo3d5l&dl=1"
+  # 2) Ссылка на base.zip (classes*.dex + папка lib из APK базы).
+  #    Не нужна, если base.zip лежит прямо в репозитории (или в Releases с тегом "base").
+  BASE_URL: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept Android SDK licenses (SDK уже есть на раннере)
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Prepare project
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -e
+          unzip -q project.zip -d work
+          DIR=$(dirname "$(find work -name settings.gradle | head -1)")
+          echo "DIR=$DIR" >> $GITHUB_ENV
+
+          # --- база: classes*.dex + lib ---
+          mkdir base
+          if [ -f base.zip ]; then
+            echo "base.zip найден в репозитории"
+          elif [ -n "$BASE_URL" ]; then
+            curl -L --fail "$BASE_URL" -o base.zip
+          else
+            gh release download base -p base.zip
+          fi
+          unzip -q base.zip -d base
+
+          # --- dex -> jar ---
+          gh release download -R pxb4j/dex2jar -p 'dex-tools-*.zip' -D tools
+          unzip -q tools/dex-tools-*.zip -d tools
+          D2J=$(find tools -name d2j-dex2jar.sh | head -1)
+          chmod +x "$(dirname "$D2J")"/*.sh
+          mkdir -p "$DIR/app/libs"
+          i=0
+          for f in $(find base -name 'classes*.dex' | sort); do
+            i=$((i+1))
+            bash "$D2J" -f -o "$DIR/app/libs/base$i.jar" "$f" || true
+          done
+          ls -la "$DIR/app/libs"
+
+          # если Preferences уже есть в jar — наш воссозданный файл не нужен (иначе дубль класса)
+          for j in "$DIR"/app/libs/*.jar; do
+            if unzip -l "$j" | grep -q 'com/saint/blackrussia/Preferences.class'; then
+              rm -f "$DIR/app/src/main/java/com/saint/blackrussia/Preferences.java"
+            fi
+          done
+
+          # --- нативные библиотеки ---
+          LIB=$(find base -type d -name lib | head -1)
+          for abi in arm64-v8a armeabi-v7a; do
+            if [ -d "$LIB/$abi" ]; then
+              mkdir -p "$DIR/app/src/main/jniLibs/$abi"
+              cp -r "$LIB/$abi/." "$DIR/app/src/main/jniLibs/$abi/"
+            fi
+          done
+
+          # --- assets базы (если есть) ---
+          if [ -d base/assets ]; then
+            mkdir -p "$DIR/app/src/main/assets"
+            cp -r base/assets/. "$DIR/app/src/main/assets/"
+          fi
+
+          # --- ссылка на кеш ---
+          ESC=$(printf '%s' "$CACHE_URL" | sed -e 's/[&|\\]/\\&/g')
+          sed -i "s|PASTE_CACHE_ZIP_LINK_HERE|$ESC|" "$DIR/app/build.gradle"
+
+      - name: Build
+        run: |
+          cd "$DIR"
+          gradle assembleRelease --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher-apk
+          path: work/**/build/outputs/apk/release/*.apk
