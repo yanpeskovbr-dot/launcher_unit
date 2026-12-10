@@ -73,6 +73,10 @@ jobs:
           # --- lint не нужен (класс GTASA приходит позже, из dex базы) ---
           sed -i 's|buildFeatures { buildConfig true }|buildFeatures { buildConfig true }\n    lint { checkReleaseBuilds false; abortOnError false }|' "$DIR/app/build.gradle"
 
+          # --- targetSdk как у оригинальной базы (иначе libsamp не может патчить libGTASA) ---
+          sed -i 's/targetSdk 35/targetSdk 24/' "$DIR/app/build.gradle"
+          grep -n "targetSdk" "$DIR/app/build.gradle"
+
           # --- ссылка на кеш ---
           ESC=$(printf '%s' "$CACHE_URL" | sed -e 's/[&|\\]/\\&/g')
           sed -i "s|PASTE_CACHE_ZIP_LINK_HERE|$ESC|" "$DIR/app/build.gradle"
