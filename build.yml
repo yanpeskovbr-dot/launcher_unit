@@ -5,7 +5,7 @@ on:
 
 env:
   # 1) ПРЯМАЯ публичная ссылка на zip с кешем (anim, texdb, audio, data, models, SAMP в корне архива)
-  CACHE_URL: "PASTE_CACHE_ZIP_LINK_HERE"
+  CACHE_URL: "https://www.dropbox.com/scl/fi/nc40l1o9upelfwb2turj3/cache.zip?rlkey=9xgz6d2vy45t01rtajii63cx5&st=c9bo3d5l&dl=1"
   # 2) Ссылка на base.zip (classes*.dex + папка lib из APK базы).
   #    Оставь пустым, если base.zip загружен в Releases репозитория с тегом "base".
   BASE_URL: ""
