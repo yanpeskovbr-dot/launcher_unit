@@ -8,6 +8,10 @@ env:
   CACHE_URL: "https://www.dropbox.com/scl/fi/nc40l1o9upelfwb2turj3/cache.zip?rlkey=9xgz6d2vy45t01rtajii63cx5&st=c9bo3d5l&dl=1"
   # Ссылка на base.zip нужна, только если файла base.zip нет в репозитории
   BASE_URL: ""
+  # Переименование приложения (оставь APP_PACKAGE пустым, чтобы не переименовывать)
+  OLD_PACKAGE: "com.crystalmobiledevil.game"
+  APP_PACKAGE: "com.unitrp.game"
+  APP_NAME: "UNIT RP"
 
 jobs:
   build:
@@ -51,6 +55,48 @@ jobs:
           ESC=$(printf '%s' "$CACHE_URL" | sed -e 's/[&|\\]/\\&/g')
           sed -i "s|PASTE_CACHE_ZIP_LINK_HERE|$ESC|" "$DIR/app/build.gradle"
 
+      - name: Rebrand base APK (package, name, icon)
+        run: |
+          PACK_BASE=base.zip
+          if [ -n "$APP_PACKAGE" ]; then
+            ok=1
+            curl -L --fail -o apktool.jar "https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar" || ok=0
+            if [ $ok = 1 ]; then java -jar apktool.jar d -s -f base.zip -o ap || ok=0; fi
+            if [ $ok = 1 ]; then
+              ICONS="$DIR/icons" python3 - <<'PY' || ok=0
+          import glob, os, re, shutil
+          old = os.environ['OLD_PACKAGE']; new = os.environ['APP_PACKAGE']; name = os.environ['APP_NAME']
+          mf = 'ap/AndroidManifest.xml'
+          s = open(mf, encoding='utf-8').read()
+          s = s.replace('package="%s"' % old, 'package="%s"' % new)
+          s = s.replace('authorities="%s' % old, 'authorities="%s' % new)
+          def fix(m):
+              t = m.group(0)
+              for a in ('icon', 'roundIcon', 'logo', 'label'):
+                  t = re.sub(r'\s+android:%s="[^"]*"' % a, '', t)
+              return t.replace('<application',
+                  '<application android:label="%s" android:icon="@mipmap/unit_icon" android:roundIcon="@mipmap/unit_icon"' % name, 1)
+          s2 = re.sub(r'<application\b[^>]*>', fix, s, count=1, flags=re.S)
+          assert s2 != s, 'manifest not changed'
+          open(mf, 'w', encoding='utf-8').write(s2)
+          for d in glob.glob(os.environ['ICONS'] + '/mipmap-*'):
+              dst = 'ap/res/' + os.path.basename(d)
+              os.makedirs(dst, exist_ok=True)
+              for f in glob.glob(d + '/*.png'):
+                  shutil.copy(f, dst)
+          print('manifest patched')
+          PY
+            fi
+            if [ $ok = 1 ]; then java -jar apktool.jar b ap -o rebuilt.apk || ok=0; fi
+            if [ $ok = 1 ] && [ -s rebuilt.apk ]; then
+              PACK_BASE=rebuilt.apk
+              echo "Переименование выполнено"
+            else
+              echo "::warning::Переименование не удалось, собираю с исходным пакетом"
+            fi
+          fi
+          echo "PACK_BASE=$PACK_BASE" >> $GITHUB_ENV
+
       - name: Build launcher dex
         run: |
           cd "$DIR"
@@ -62,11 +108,12 @@ jobs:
           LAUNCHER_APK=$(find "$DIR" -path '*outputs/apk/release/*.apk' | head -1)
           echo "Launcher APK: $LAUNCHER_APK"
           mkdir -p final
-          python3 - "$LAUNCHER_APK" base.zip final/unsigned.apk <<'PY'
+          python3 - "$LAUNCHER_APK" "$PACK_BASE" base.zip final/unsigned.apk <<'PY'
           import re, sys, zipfile
-          launcher_apk, base_apk, out_path = sys.argv[1:4]
+          launcher_apk, base_apk, orig_apk, out_path = sys.argv[1:5]
           launcher_dex = zipfile.ZipFile(launcher_apk).read('classes.dex')
           zb = zipfile.ZipFile(base_apk)
+          zorig = zipfile.ZipFile(orig_apk)
 
           def idx(n):
               m = re.search(r'classes(\d*)\.dex$', n)
@@ -74,21 +121,30 @@ jobs:
 
           base_dex = sorted([n for n in zb.namelist() if re.fullmatch(r'classes\d*\.dex', n)], key=idx)
           rename = {n: 'classes%d.dex' % (idx(n) + 1) for n in base_dex}
-          print('base dex:', rename)
+          print('base apk:', base_apk, 'dex:', rename)
 
           sig = re.compile(r'^META-INF/[^/]+\.(SF|RSA|DSA|EC|MF)$|^META-INF/CERT\.')
+          written = set()
           with zipfile.ZipFile(out_path, 'w') as zo:
               zo.writestr(zipfile.ZipInfo('classes.dex', (1981, 1, 1, 1, 1, 0)), launcher_dex,
                           compress_type=zipfile.ZIP_DEFLATED)
-              for item in zb.infolist():
-                  name = item.filename
-                  if name.endswith('/') or sig.match(name):
-                      continue
-                  zi = zipfile.ZipInfo(rename.get(name, name), item.date_time)
-                  zi.compress_type = item.compress_type
-                  zi.external_attr = item.external_attr
-                  zo.writestr(zi, zb.read(name))
-          print('written', out_path)
+              written.add('classes.dex')
+              for src in (zb, zorig):
+                  for item in src.infolist():
+                      name = item.filename
+                      if name.endswith('/') or sig.match(name):
+                          continue
+                      if src is zorig and not name.startswith('META-INF/'):
+                          continue
+                      new_name = rename.get(name, name) if src is zb else name
+                      if new_name in written:
+                          continue
+                      zi = zipfile.ZipInfo(new_name, item.date_time)
+                      zi.compress_type = item.compress_type
+                      zi.external_attr = item.external_attr
+                      zo.writestr(zi, src.read(name))
+                      written.add(new_name)
+          print('written', out_path, len(written), 'entries')
           PY
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$BT/zipalign" -p -f 4 final/unsigned.apk final/aligned.apk
