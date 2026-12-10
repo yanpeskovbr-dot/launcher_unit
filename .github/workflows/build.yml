@@ -4,10 +4,9 @@ on:
   push:
 
 env:
-  # 1) ПРЯМАЯ публичная ссылка на zip с кешем (anim, texdb, audio, data, models, SAMP в корне архива)
+  # Прямая ссылка на zip с кешем (anim, texdb, audio, data, models, SAMP в корне архива)
   CACHE_URL: "https://www.dropbox.com/scl/fi/nc40l1o9upelfwb2turj3/cache.zip?rlkey=9xgz6d2vy45t01rtajii63cx5&st=c9bo3d5l&dl=1"
-  # 2) Ссылка на base.zip (classes*.dex + папка lib из APK базы).
-  #    Не нужна, если base.zip лежит прямо в репозитории (или в Releases с тегом "base").
+  # Ссылка на base.zip нужна, только если файла base.zip нет в репозитории
   BASE_URL: ""
 
 jobs:
@@ -35,7 +34,7 @@ jobs:
           DIR=$(dirname "$(find work -name settings.gradle | head -1)")
           echo "DIR=$DIR" >> $GITHUB_ENV
 
-          # --- база: classes*.dex + lib ---
+          # --- база: classes*.dex + lib + assets ---
           mkdir base
           if [ -f base.zip ]; then
             echo "base.zip найден в репозитории"
@@ -46,25 +45,15 @@ jobs:
           fi
           unzip -q base.zip -d base
 
-          # --- dex -> jar ---
-          gh release download -R pxb4j/dex2jar -p 'dex-tools-*.zip' -D tools
-          unzip -q tools/dex-tools-*.zip -d tools
-          D2J=$(find tools -name d2j-dex2jar.sh | head -1)
-          chmod +x "$(dirname "$D2J")"/*.sh
-          mkdir -p "$DIR/app/libs"
-          i=0
+          # --- dex базы: потом добавим в готовый APK как classes2.dex, classes3.dex ... ---
+          mkdir dexadd
+          n=2
           for f in $(find base -name 'classes*.dex' | sort); do
-            i=$((i+1))
-            bash "$D2J" -f -o "$DIR/app/libs/base$i.jar" "$f" || true
+            cp "$f" "dexadd/classes$n.dex"
+            n=$((n+1))
           done
-          ls -la "$DIR/app/libs"
-
-          # если Preferences уже есть в jar — наш воссозданный файл не нужен (иначе дубль класса)
-          for j in "$DIR"/app/libs/*.jar; do
-            if unzip -l "$j" | grep -q 'com/saint/blackrussia/Preferences.class'; then
-              rm -f "$DIR/app/src/main/java/com/saint/blackrussia/Preferences.java"
-            fi
-          done
+          ls -la dexadd
+          if [ -z "$(ls dexadd)" ]; then echo "В base.zip нет classes.dex"; exit 1; fi
 
           # --- нативные библиотеки ---
           LIB=$(find base -type d -name lib | head -1)
@@ -81,6 +70,9 @@ jobs:
             cp -r base/assets/. "$DIR/app/src/main/assets/"
           fi
 
+          # --- lint не нужен (класс GTASA приходит позже, из dex базы) ---
+          sed -i 's|buildFeatures { buildConfig true }|buildFeatures { buildConfig true }\n    lint { checkReleaseBuilds false; abortOnError false }|' "$DIR/app/build.gradle"
+
           # --- ссылка на кеш ---
           ESC=$(printf '%s' "$CACHE_URL" | sed -e 's/[&|\\]/\\&/g')
           sed -i "s|PASTE_CACHE_ZIP_LINK_HERE|$ESC|" "$DIR/app/build.gradle"
@@ -90,7 +82,26 @@ jobs:
           cd "$DIR"
           gradle assembleRelease --no-daemon
 
+      - name: Add base dex and sign
+        run: |
+          set -e
+          APK=$(find "$DIR" -path '*outputs/apk/release/*.apk' | head -1)
+          echo "APK: $APK"
+          mkdir -p final
+          cp "$APK" final/unsigned.apk
+          (cd dexadd && zip -q ../final/unsigned.apk classes*.dex)
+          zip -q -d final/unsigned.apk 'META-INF/*' || true
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -p -f 4 final/unsigned.apk final/aligned.apk
+          keytool -genkeypair -keystore final/ks.jks -storepass android -keypass android \
+            -alias key -dname "CN=Launcher" -keyalg RSA -keysize 2048 -validity 10000
+          "$BT/apksigner" sign --ks final/ks.jks --ks-pass pass:android --key-pass pass:android \
+            --out final/launcher.apk final/aligned.apk
+          "$BT/apksigner" verify final/launcher.apk
+          rm -f final/ks.jks final/unsigned.apk final/aligned.apk
+          ls -la final
+
       - uses: actions/upload-artifact@v4
         with:
           name: launcher-apk
-          path: work/**/build/outputs/apk/release/*.apk
+          path: final/launcher.apk
